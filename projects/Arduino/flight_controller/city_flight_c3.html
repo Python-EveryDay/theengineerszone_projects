@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>City Flight</title>
+<style>
+ html,body{margin:0;height:100%;overflow:hidden}
+ canvas{display:block;width:100%;height:100%}
+ #hud{position:fixed;top:10px;left:10px;padding:8px 14px;background:#000a;color:#fff;font:14px/1.6 sans-serif;border-radius:6px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<button id="usb" style="position:fixed;top:10px;right:10px;padding:10px 16px;font-size:15px">Connect board</button>
+<script>
+const c=document.getElementById('c'), hud=document.getElementById('hud');
+const gl=c.getContext('webgl',{antialias:true});
+if(!gl) hud.textContent='WebGL is not available in this browser';
+
+const VS=`attribute vec3 p; attribute vec3 n;
+uniform mat4 vp, model; uniform vec3 size;
+varying vec3 w, nor, loc;
+void main(){ loc=p*size; vec4 q=model*vec4(loc,1.); w=q.xyz; nor=mat3(model)*n; gl_Position=vp*q; }`;
+const FS=`precision mediump float;
+uniform vec3 color, eye; uniform float windows;
+varying vec3 w, nor, loc;
+void main(){
+ vec3 N=normalize(nor); vec3 col=color;
+ if(windows>.5 && abs(N.y)<.5){
+  float u=abs(N.x)>.5?loc.z:loc.x;
+  if(fract(u/4.)>.25 && fract(w.y/4.)>.35)
+   col=mix(vec3(.18,.28,.40),vec3(.55,.70,.85),fract(sin(floor(u/4.)*12.9+floor(w.y/4.)*78.2)*437.5));
+ }
+ col*=.55+.45*max(dot(N,normalize(vec3(.4,.8,.3))),0.);
+ float f=clamp((distance(w,eye)-150.)/450.,0.,1.);
+ gl_FragColor=vec4(mix(col,vec3(.66,.80,.93),f),1.);
+}`;
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+ if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s); return s;}
+const pr=gl.createProgram();
+gl.attachShader(pr,sh(gl.VERTEX_SHADER,VS)); gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(pr); gl.useProgram(pr);
+const U={}; ['vp','model','size','color','eye','windows'].forEach(k=>U[k]=gl.getUniformLocation(pr,k));
+
+// unit cube
+const data=[];
+for(const [axis,s] of [[0,1],[0,-1],[1,1],[1,-1],[2,1],[2,-1]])
+ for(const [a,b] of [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]]){
+  const v=[0,0,0], n=[0,0,0];
+  v[axis]=s*.5; v[(axis+1)%3]=a*.5; v[(axis+2)%3]=b*.5; n[axis]=s;
+  data.push(...v,...n);
+ }
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+['p','n'].forEach((name,i)=>{const l=gl.getAttribLocation(pr,name);gl.enableVertexAttribArray(l);
+ gl.vertexAttribPointer(l,3,gl.FLOAT,false,24,i*12);});
+
+// column-major matrices
+const mul=(a,b)=>{const o=new Array(16).fill(0);for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)o[c*4+r]+=a[k*4+r]*b[c*4+k];return o;};
+const T=(x,y,z)=>[1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1];
+const RX=a=>[1,0,0,0, 0,Math.cos(a),Math.sin(a),0, 0,-Math.sin(a),Math.cos(a),0, 0,0,0,1];
+const RY=a=>[Math.cos(a),0,-Math.sin(a),0, 0,1,0,0, Math.sin(a),0,Math.cos(a),0, 0,0,0,1];
+const RZ=a=>[Math.cos(a),Math.sin(a),0,0, -Math.sin(a),Math.cos(a),0,0, 0,0,1,0, 0,0,0,1];
+const persp=(fov,asp,n,f)=>{const t=1/Math.tan(fov/2);return [t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0];};
+
+function box(model,size,color,win){
+ gl.uniformMatrix4fv(U.model,false,model); gl.uniform3fv(U.size,size);
+ gl.uniform3fv(U.color,color); gl.uniform1f(U.windows,win?1:0);
+ gl.drawArrays(gl.TRIANGLES,0,36);
+}
+const at=(x,y,z,s,col,win)=>box(T(x,y,z),s,col,win);
+
+// endless city: each block is generated from its grid position
+const BLOCK=60;
+const hash=(i,j,k)=>{const s=Math.sin(i*127.1+j*311.7+k*74.7)*43758.5453;return s-Math.floor(s);};
+const COLORS=[[.75,.70,.62],[.62,.66,.72],[.72,.45,.36],[.85,.83,.78],[.45,.55,.62]];
+function building(i,j){
+ if(hash(i,j,1)<.15) return null;               // park
+ return {x:i*BLOCK+BLOCK/2, z:j*BLOCK+BLOCK/2,
+  w:20+hash(i,j,2)*14, d:20+hash(i,j,3)*14, h:15+Math.pow(hash(i,j,4),2)*75,
+  col:COLORS[Math.floor(hash(i,j,5)*COLORS.length)]};
+}
+
+let P, speed=32, crashed=0;
+function reset(){P={x:0,y:45,z:0,yaw:0,pitch:0,roll:0};}
+reset();
+
+const keys={};
+addEventListener('keydown',e=>{keys[e.key]=true; if(e.key.startsWith('Arrow'))e.preventDefault(); if(e.key==='r')reset();});
+addEventListener('keyup',e=>keys[e.key]=false);
+
+// tilt data from the board over Web Serial
+const link={x:0,y:0,time:-1e9,msg:'Click "Connect board", or use arrow keys'};
+const btn=document.getElementById('usb');
+function readLine(line){
+ const m=line.trim().match(/^(-?\d+),(-?\d+)$/);
+ if(m){link.x=m[1]/127; link.y=m[2]/127; link.time=performance.now();}
+ else if(line.includes('not found')) link.msg='Board connected, but MPU-6050 not found';
+}
+btn.onclick=async()=>{
+ btn.blur();
+ if(!navigator.serial){link.msg='Open this file in Chrome or Edge on a computer'; return;}
+ try{
+  const port=await navigator.serial.requestPort();
+  await port.open({baudRate:115200});
+  await port.setSignals({dataTerminalReady:true,requestToSend:false});
+  btn.hidden=true; link.msg='Waiting for data from the board';
+  const reader=port.readable.getReader(), dec=new TextDecoder();
+  let buf='';
+  try{
+   for(;;){
+    const {value,done}=await reader.read(); if(done)break;
+    buf+=dec.decode(value,{stream:true});
+    const lines=buf.split('\n'); buf=lines.pop(); lines.forEach(readLine);
+   }
+  } finally { reader.releaseLock(); await port.close(); btn.hidden=false; }
+ }catch(e){link.msg='Could not connect. Close Serial Monitor and try again'; btn.hidden=false;}
+};
+
+function input(){
+ const pad=[...(navigator.getGamepads?navigator.getGamepads():[])].find(p=>p&&p.connected);
+ const live=performance.now()-link.time<500;
+ let x=live?link.x:pad?pad.axes[0]:0, y=live?link.y:pad?pad.axes[1]:0;
+ if(keys.ArrowLeft)x=-1; if(keys.ArrowRight)x=1; if(keys.ArrowUp)y=-1; if(keys.ArrowDown)y=1;
+ return {x,y,pad,live};
+}
+
+function update(dt,s){
+ if(crashed>0){crashed-=dt; if(crashed<=0)reset(); return;}
+ const ease=Math.min(dt*3,1);
+ P.roll +=(s.x*.8 -P.roll )*ease;
+ P.pitch+=(-s.y*.45-P.pitch)*ease;
+ P.yaw  -=Math.sin(P.roll)*1.1*dt;               // banking turns the plane
+ const f=Math.cos(P.pitch)*speed*dt;
+ P.x-=Math.sin(P.yaw)*f; P.z-=Math.cos(P.yaw)*f;
+ P.y=Math.min(P.y+Math.sin(P.pitch)*speed*dt,160);
+ const b=building(Math.floor(P.x/BLOCK),Math.floor(P.z/BLOCK));
+ if(P.y<2 || (b && Math.abs(P.x-b.x)<b.w/2+1.5 && Math.abs(P.z-b.z)<b.d/2+1.5 && P.y<b.h+1)) crashed=1.5;
+}
+
+function city(t){
+ const ci=Math.floor(P.x/BLOCK), cj=Math.floor(P.z/BLOCK), R=8;
+ at(P.x,-1,P.z,[1400,1,1400],[.23,.24,.26]);      // asphalt
+ for(let i=ci-R;i<=ci+R;i++) for(let j=cj-R;j<=cj+R;j++){
+  const x=i*BLOCK, z=j*BLOCK, mx=x+BLOCK/2, mz=z+BLOCK/2;
+  const b=building(i,j);
+  at(mx,-.3,mz,[44,.6,44], b?[.60,.60,.58]:[.30,.55,.26]);   // pavement or park
+  for(let k=10;k<BLOCK;k+=10){                    // lane markings
+   at(x,-.4,z+k,[.5,.1,4],[.95,.85,.30]);
+   at(x+k,-.4,z,[4,.1,.5],[.95,.85,.30]);
+  }
+  if(b){
+   at(b.x,b.h/2,b.z,[b.w,b.h,b.d],b.col,true);
+   at(b.x,b.h+1,b.z,[b.w*.4,2,b.d*.4],[.4,.4,.42]);
+  } else for(let k=0;k<5;k++){
+   const tx=mx-16+hash(i,j,10+k)*32, tz=mz-16+hash(i,j,20+k)*32;
+   at(tx,1.5,tz,[1,3,1],[.40,.28,.18]); at(tx,4.5,tz,[4,4,4],[.18,.45,.20]);
+  }
+  const d=((t*14+hash(i,j,6)*BLOCK)%BLOCK);       // cars
+  at(x+3.5,.4,z+d,[2.4,1.4,4.5],COLORS[(i*i+j*j)%5]);
+  at(x+d,.4,z-3.5,[4.5,1.4,2.4],[.80,.15,.12]);
+ }
+}
+
+function plane(t){
+ const m=mul(mul(mul(T(P.x,P.y,P.z),RY(P.yaw)),RX(P.pitch)),RZ(-P.roll));
+ const part=(x,y,z,s,col,r)=>box(r?mul(mul(m,T(x,y,z)),r):mul(m,T(x,y,z)),s,col);
+ const white=[.95,.96,.97], red=[.82,.15,.12];
+ part(0,0,0,[1,1,6],white);        // fuselage
+ part(0,0,-3.4,[.8,.8,.9],red);    // nose
+ part(0,.1,-.4,[10,.18,1.4],white);// wings
+ part(-5.2,.1,-.4,[.5,.22,1.4],red); part(5.2,.1,-.4,[.5,.22,1.4],red);
+ part(0,.2,2.6,[3.6,.15,.8],white);// tailplane
+ part(0,1,2.7,[.18,1.6,.9],red);   // fin
+ part(0,.65,-1,[.7,.4,1.4],[.15,.25,.40]);   // cockpit
+ part(0,0,-3.9,[.15,2.4,.08],[.15,.15,.15],RZ(t*30)); // propeller
+}
+
+function frame(ms){
+ const t=ms/1000, dt=Math.min(t-(frame.last||t),.05); frame.last=t;
+ const s=input(); update(dt,s);
+ if(c.width!==innerWidth||c.height!==innerHeight){c.width=innerWidth;c.height=innerHeight;}
+ gl.viewport(0,0,c.width,c.height); gl.enable(gl.DEPTH_TEST);
+ gl.clearColor(.66,.80,.93,1); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+
+ const eye=[P.x+Math.sin(P.yaw)*19, P.y+6, P.z+Math.cos(P.yaw)*19];   // chase camera
+ const view=mul(mul(mul(RZ(P.roll*.25),RX(.2)),RY(-P.yaw)),T(-eye[0],-eye[1],-eye[2]));
+ gl.uniformMatrix4fv(U.vp,false,mul(persp(1.1,c.width/c.height,1,900),view));
+ gl.uniform3fv(U.eye,eye);
+ city(t); plane(t);
+
+ hud.innerHTML=(crashed>0?'<b>CRASHED! Restarting...</b>':'Height: '+Math.round(P.y)+' m')+
+  '<br>'+(s.live?'Board connected':link.msg)+'<br>R: restart';
+ requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
